@@ -1,7 +1,7 @@
 (defsystem "ldap-protocol"
   :version "0.1.0"
   :description "CLOS LDAP protocol for cl-stack (RFC 4511/4515, stack-ldap)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("encoding-protocol")
   :serial t
