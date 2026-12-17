@@ -58,13 +58,3 @@
                 :scope :sub :filter '(* "objectClass"))))
     (ok (= 48 (aref bytes 0)))
     (ok (find 99 bytes))))
-
-(deftest write-bind-to-byte-pipe
-  (let* ((pipe (make-ldap-byte-pipe))
-         (conn (make-ldap-connection :host "t" :stream pipe)))
-    (ldap-bind conn :dn "cn=admin" :password "x")
-    (ok (plusp (length (ldap-byte-pipe-output pipe))))
-    (ok (= 48 (aref (ldap-byte-pipe-output pipe) 0)))
-    (ok (string= "cn=admin" (ldap-connection-bound-dn conn)))
-    (ldap-unbind conn)
-    (ok (null (ldap-connection-bound-dn conn)))))

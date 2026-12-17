@@ -68,6 +68,7 @@
    #:compile-ldap-filter
    #:ldap-filter-string
    #:encode-ldap-filter
+   #:escape-ldap-filter-value
 
    ;; BER / PDUs (internal codec, exported for tests)
    #:ber-encode-integer
