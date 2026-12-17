@@ -115,12 +115,27 @@
                    password (if (consp creds) (second creds) nil))
              (go :retry)))))))
 
-(defgeneric ldap-bind (connection &key dn password)
-  (:documentation "Simple bind. SASL is deferred. Signals LDAP-INVALID-CREDENTIALS etc."))
+(defun %refuse-unauthenticated-bind (dn password allow-unauthenticated)
+  "RFC 4513 §5.1.2: a DN with an empty password is an unauthenticated bind."
+  (when (and (plusp (length (or dn "")))
+             (zerop (length (or password "")))
+             (not allow-unauthenticated))
+    (error 'ldap-unwilling-to-perform
+           :message "unauthenticated bind refused (DN with an empty password); pass :allow-unauthenticated t to allow it")))
+
+(defgeneric ldap-bind (connection &key dn password allow-unauthenticated)
+  (:documentation "Simple bind. SASL is deferred. Signals LDAP-INVALID-CREDENTIALS etc.
+BOUND-DN is cleared first and set only after a successful bind.
+A non-empty DN with an empty password (an unauthenticated bind, RFC 4513
+§5.1.2) signals LDAP-UNWILLING-TO-PERFORM unless ALLOW-UNAUTHENTICATED.
+On a wire connection responses are not decoded yet, so this signals
+LDAP-UNWILLING-TO-PERFORM and sends nothing."))
 
 (defgeneric ldap-search (connection &key base scope deref filter attributes
                                       types-only size-limit time-limit)
-  (:documentation "Search. SCOPE is :BASE :ONE :SUB. FILTER is a sexp or LDAP-FILTER."))
+  (:documentation "Search. SCOPE is :BASE :ONE :SUB. FILTER is a sexp or LDAP-FILTER.
+On a wire connection results are not decoded yet, so this signals
+LDAP-UNWILLING-TO-PERFORM and sends nothing."))
 
 (defgeneric ldap-compare (connection dn attribute value &key)
   (:documentation "Compare ATTRIBUTE=VALUE at DN. Returns T or NIL."))
@@ -137,37 +152,23 @@
 (defgeneric ldap-unbind (connection &key)
   (:documentation "Unbind and clear BOUND-DN."))
 
-(defmethod ldap-bind ((connection ldap-connection) &key dn password)
+(defmethod ldap-bind ((connection ldap-connection) &key dn password allow-unauthenticated)
   (%ensure-stream connection)
   (call-with-bind-restarts
    (or dn "") (or password "")
    (lambda (dn password)
-     (ldap-write-octets
-      connection
-      (encode-ldap-bind-request
-       :message-id (ldap-next-message-id connection)
-       :name dn :password password))
-     (setf (ldap-connection-bound-dn connection) (if (plusp (length dn)) dn nil))
-     connection)))
+     (setf (ldap-connection-bound-dn connection) nil)
+     (%refuse-unauthenticated-bind dn password allow-unauthenticated)
+     (error 'ldap-unwilling-to-perform
+            :message "wire bind cannot be confirmed: BindResponse decoding is not implemented; nothing was sent — use mock-ldap-directory"))))
 
-(defmethod ldap-search ((connection ldap-connection) &key (base "")
-                                                       (scope :sub)
-                                                       (deref :never)
-                                                       filter
-                                                       attributes
-                                                       types-only
-                                                       (size-limit 0)
-                                                       (time-limit 0))
+(defmethod ldap-search ((connection ldap-connection) &key base scope deref filter
+                                                       attributes types-only
+                                                       size-limit time-limit)
+  (declare (ignore base scope deref filter attributes types-only size-limit time-limit))
   (%ensure-stream connection)
-  (ldap-write-octets
-   connection
-   (encode-ldap-search-request
-    :message-id (ldap-next-message-id connection)
-    :base base :scope scope :deref deref
-    :filter filter :attributes attributes
-    :types-only types-only
-    :size-limit size-limit :time-limit time-limit))
-  nil)
+  (error 'ldap-unwilling-to-perform
+         :message "wire search cannot return entries: SearchResult decoding is not implemented; nothing was sent — use mock-ldap-directory"))
 
 (defmethod ldap-compare ((connection ldap-connection) dn attribute value &key)
   (declare (ignore dn attribute value))

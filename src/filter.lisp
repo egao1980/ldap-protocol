@@ -37,7 +37,9 @@
 
 (defclass ldap-filter-substring (ldap-filter)
   ((attribute :initarg :attribute :reader ldap-filter-attribute)
-   (value :initarg :value :reader ldap-filter-value)))
+   (initial :initarg :initial :initform nil :reader ldap-filter-initial)
+   (any :initarg :any :initform nil :reader ldap-filter-any)
+   (final :initarg :final :initform nil :reader ldap-filter-final)))
 
 (defun %stringify (x)
   (etypecase x
@@ -59,36 +61,127 @@
     ((or (%sym-name= op "<=") (eq op :le)) :le)
     ((or (%sym-name= op "~=") (eq op :approx)) :approx)
     ((or (%sym-name= op "*") (eq op :present)) :present)
+    ((eq op :substring) :substring)
     (t nil)))
 
-(defun %present-or-substring (attr value)
-  (let ((attr (%stringify attr))
-        (value (%stringify value)))
-    (cond
-      ((string= value "*")
-       (make-instance 'ldap-filter-present :attribute attr))
-      ((find #\* value)
-       (make-instance 'ldap-filter-substring :attribute attr :value value))
-      (t
-       (make-instance 'ldap-filter-equality :attribute attr :value value)))))
+(defun %filter-error (control &rest args)
+  (error 'ldap-filter-error :message (apply #'format nil control args)))
+
+(defun %ascii-alpha-p (c)
+  (or (char<= #\a c #\z) (char<= #\A c #\Z)))
+
+(defun %ascii-digit-p (c)
+  (char<= #\0 c #\9))
+
+(defun %keychar-p (c)
+  (or (%ascii-alpha-p c) (%ascii-digit-p c) (char= c #\-)))
+
+(defun %descr-p (s)
+  "RFC 4512 descr: ALPHA *(ALPHA / DIGIT / HYPHEN)."
+  (and (plusp (length s))
+       (%ascii-alpha-p (char s 0))
+       (every #'%keychar-p s)))
+
+(defun %numericoid-p (s)
+  "RFC 4512 numericoid: number 1*(DOT number), no leading zeros."
+  (let ((parts (uiop:split-string s :separator ".")))
+    (and (> (length parts) 1)
+         (every (lambda (p)
+                  (and (plusp (length p))
+                       (every #'%ascii-digit-p p)
+                       (or (= 1 (length p)) (char/= #\0 (char p 0)))))
+                parts))))
+
+(defun %attribute-description-p (s)
+  "RFC 4512 attributedescription: (descr / numericoid) *(SEMI 1*keychar)."
+  (let ((parts (uiop:split-string s :separator ";")))
+    (and (or (%descr-p (first parts)) (%numericoid-p (first parts)))
+         (every (lambda (o) (and (plusp (length o)) (every #'%keychar-p o)))
+                (rest parts)))))
+
+(defun %filter-attribute (x)
+  (let ((s (typecase x
+             (string x)
+             ((and symbol (not null)) (string x))
+             (t (%filter-error "filter attribute must be a string or symbol, got ~S"
+                               (type-of x))))))
+    (unless (%attribute-description-p s)
+      (%filter-error "invalid attribute description ~S" s))
+    s))
+
+(defun %filter-value (x)
+  "A filter assertion value: a string, an integer or an octet vector."
+  (typecase x
+    (string x)
+    (integer (princ-to-string x))
+    ((vector (unsigned-byte 8)) (coerce x 'octet-vector))
+    (t (%filter-error "filter value must be a string, integer or octet vector, got ~S"
+                      (type-of x)))))
+
+(defun %value-octets (value)
+  (if (stringp value) (string-to-utf8 value) value))
+
+(defun escape-ldap-filter-value (value)
+  "RFC 4515 §3 escaped form of VALUE (string, integer or octet vector).
+Strings are taken as UTF-8. Every octet that is NUL, a control character,
+* ( ) \\ or outside ASCII is written as \\xx, so the result is always a
+literal match when placed in a filter string."
+  (with-output-to-string (o)
+    (loop for b across (%value-octets (%filter-value value))
+          do (if (or (< b #x20) (> b #x7E) (member b '(#x2A #x28 #x29 #x5C)))
+                 (format o "\\~(~2,'0x~)" b)
+                 (write-char (code-char b) o)))))
+
+(defun %ava-filter (class sexp)
+  (unless (and (listp (cdr sexp)) (= (length sexp) 3))
+    (%filter-error "(~A attribute value) takes two arguments" (first sexp)))
+  (make-instance class
+                 :attribute (%filter-attribute (second sexp))
+                 :value (%filter-value (third sexp))))
+
+(defun %substring-filter (sexp)
+  (let ((plist (cddr sexp)))
+    (unless (and (consp (cdr sexp))
+                 (evenp (length plist))
+                 (loop for k in plist by #'cddr
+                       always (member k '(:initial :any :final))))
+      (%filter-error "(:substring attribute &key initial any final), got ~S" sexp))
+    (flet ((part (x)
+             (let ((v (%filter-value x)))
+               (when (zerop (length v))
+                 (%filter-error "empty substring part in ~S" sexp))
+               v)))
+      (let* ((initial (getf plist :initial))
+             (any (getf plist :any))
+             (final (getf plist :final))
+             (initial (and initial (part initial)))
+             (any (mapcar #'part (if (listp any) any (list any))))
+             (final (and final (part final))))
+        (unless (or initial any final)
+          (%filter-error "substring filter needs :initial, :any or :final"))
+        (make-instance 'ldap-filter-substring
+                       :attribute (%filter-attribute (second sexp))
+                       :initial initial :any any :final final)))))
 
 (defun compile-ldap-filter (sexp)
   "Compile a sexp DSL filter into an LDAP-FILTER object.
 
    (& (= \"objectClass\" \"person\") (~= \"cn\" x))
-   Operators: & | !  =  >=  <=  ~=  *   (also :and :or :not :eq :ge :le :approx :present)."
+   Operators: & | !  =  >=  <=  ~=  *   (also :and :or :not :eq :ge :le :approx :present).
+   (= attr value) is always an equality match: * in VALUE is literal.
+   Substrings: (:substring attr :initial \"a\" :any (\"b\" \"c\") :final \"d\").
+   Values are strings, integers or octet vectors; attributes are RFC 4512
+   attribute descriptions. Anything else signals LDAP-FILTER-ERROR."
   (cond
     ((ldap-filter-p sexp) sexp)
     ((or (null sexp) (eq sexp t) (eq sexp :present))
      (make-instance 'ldap-filter-present :attribute "objectClass"))
     ((not (consp sexp))
-     (error 'ldap-filter-error
-            :message (format nil "filter sexp must be a list, got ~S" sexp)))
+     (%filter-error "filter sexp must be a list, got ~S" sexp))
     (t
      (let ((kind (%op-name (first sexp))))
        (unless kind
-         (error 'ldap-filter-error
-                :message (format nil "unknown filter operator ~S" (first sexp))))
+         (%filter-error "unknown filter operator ~S" (first sexp)))
        (ecase kind
          (:and
           (make-instance 'ldap-filter-and
@@ -98,49 +191,19 @@
                          :filters (mapcar #'compile-ldap-filter (rest sexp))))
          (:not
           (unless (= (length sexp) 2)
-            (error 'ldap-filter-error :message "(! filter) takes one child"))
+            (%filter-error "(! filter) takes one child"))
           (make-instance 'ldap-filter-not
                          :filter (compile-ldap-filter (second sexp))))
          (:present
+          (unless (= (length sexp) 2)
+            (%filter-error "(* attribute) takes one argument"))
           (make-instance 'ldap-filter-present
-                         :attribute (%stringify (second sexp))))
-         (:eq
-          (%present-or-substring (second sexp) (third sexp)))
-         (:ge
-          (make-instance 'ldap-filter-ge
-                         :attribute (%stringify (second sexp))
-                         :value (%stringify (third sexp))))
-         (:le
-          (make-instance 'ldap-filter-le
-                         :attribute (%stringify (second sexp))
-                         :value (%stringify (third sexp))))
-         (:approx
-          (make-instance 'ldap-filter-approx
-                         :attribute (%stringify (second sexp))
-                         :value (%stringify (third sexp)))))))))
-
-(defun %escape-assertion (value)
-  "RFC 4515 §3 — escape NUL * ( ) \\ and non-ASCII as \\XX."
-  (with-output-to-string (o)
-    (loop for c across value
-          for code = (char-code c)
-          do (cond
-               ((or (char= c #\Nul) (char= c #\*) (char= c #\()
-                    (char= c #\)) (char= c #\\)
-                    (< code #x20) (> code #x7E))
-                (format o "\\~2,'0x" code))
-               (t (write-char c o))))))
-
-(defun %escape-substring (value)
-  "Escape assertion pieces; leave wildcard asterisks."
-  (with-output-to-string (o)
-    (let ((start 0)
-          (len (length value)))
-      (loop for i from 0 to len
-            do (when (or (= i len) (char= (char value i) #\*))
-                 (write-string (%escape-assertion (subseq value start i)) o)
-                 (when (< i len) (write-char #\* o))
-                 (setf start (1+ i)))))))
+                         :attribute (%filter-attribute (second sexp))))
+         (:eq (%ava-filter 'ldap-filter-equality sexp))
+         (:ge (%ava-filter 'ldap-filter-ge sexp))
+         (:le (%ava-filter 'ldap-filter-le sexp))
+         (:approx (%ava-filter 'ldap-filter-approx sexp))
+         (:substring (%substring-filter sexp)))))))
 
 (defgeneric ldap-filter-string (filter)
   (:documentation "RFC 4515 string representation of FILTER."))
@@ -160,28 +223,32 @@
 (defmethod ldap-filter-string ((filter ldap-filter-equality))
   (format nil "(~A=~A)"
           (ldap-filter-attribute filter)
-          (%escape-assertion (ldap-filter-value filter))))
+          (escape-ldap-filter-value (ldap-filter-value filter))))
 
 (defmethod ldap-filter-string ((filter ldap-filter-approx))
   (format nil "(~A~A~A)"
           (ldap-filter-attribute filter)
           "~="
-          (%escape-assertion (ldap-filter-value filter))))
+          (escape-ldap-filter-value (ldap-filter-value filter))))
 
 (defmethod ldap-filter-string ((filter ldap-filter-ge))
   (format nil "(~A>=~A)"
           (ldap-filter-attribute filter)
-          (%escape-assertion (ldap-filter-value filter))))
+          (escape-ldap-filter-value (ldap-filter-value filter))))
 
 (defmethod ldap-filter-string ((filter ldap-filter-le))
   (format nil "(~A<=~A)"
           (ldap-filter-attribute filter)
-          (%escape-assertion (ldap-filter-value filter))))
+          (escape-ldap-filter-value (ldap-filter-value filter))))
 
 (defmethod ldap-filter-string ((filter ldap-filter-substring))
-  (format nil "(~A=~A)"
-          (ldap-filter-attribute filter)
-          (%escape-substring (ldap-filter-value filter))))
+  (let ((initial (ldap-filter-initial filter))
+        (final (ldap-filter-final filter)))
+    (format nil "(~A=~@[~A~]*~{~A*~}~@[~A~])"
+            (ldap-filter-attribute filter)
+            (and initial (escape-ldap-filter-value initial))
+            (mapcar #'escape-ldap-filter-value (ldap-filter-any filter))
+            (and final (escape-ldap-filter-value final)))))
 
 (defmethod ldap-filter-string ((filter list))
   (ldap-filter-string (compile-ldap-filter filter)))
@@ -189,14 +256,7 @@
 (defun %ava (attr value)
   (concatenate-octets
    (ber-encode-octet-string attr)
-   (ber-encode-octet-string value)))
-
-(defun %substring-parts (pattern)
-  (let* ((parts (uiop:split-string pattern :separator '(#\*)))
-         (len (length pattern))
-         (star-start (and (plusp len) (char= (char pattern 0) #\*)))
-         (star-end (and (plusp len) (char= (char pattern (1- len)) #\*))))
-    (values parts star-start star-end)))
+   (ber-encode-octet-string (%value-octets value))))
 
 (defun encode-ldap-filter (filter)
   "BER Filter CHOICE (RFC 4511 §4.5.1)."
@@ -221,25 +281,20 @@
         3 (%ava (ldap-filter-attribute filter) (ldap-filter-value filter))
         :constructed t))
       (ldap-filter-substring
-       (multiple-value-bind (parts star-start star-end)
-           (%substring-parts (ldap-filter-value filter))
-         (let ((chunks nil)
-               (n (length parts)))
-           (loop for i from 0 below n
-                 for part in parts
-                 do (when (plusp (length part))
-                      (let ((tag (cond
-                                   ((and (zerop i) (not star-start)) 0)
-                                   ((and (= i (1- n)) (not star-end)) 2)
-                                   (t 1))))
-                        (push (ber-encode-context tag (string-to-utf8 part))
-                              chunks))))
-           (ber-encode-context
-            4
-            (concatenate-octets
-             (ber-encode-octet-string (ldap-filter-attribute filter))
-             (apply #'ber-encode-sequence (nreverse chunks)))
-            :constructed t))))
+       (let ((chunks
+               (append
+                (let ((initial (ldap-filter-initial filter)))
+                  (and initial (list (ber-encode-context 0 (%value-octets initial)))))
+                (mapcar (lambda (part) (ber-encode-context 1 (%value-octets part)))
+                        (ldap-filter-any filter))
+                (let ((final (ldap-filter-final filter)))
+                  (and final (list (ber-encode-context 2 (%value-octets final))))))))
+         (ber-encode-context
+          4
+          (concatenate-octets
+           (ber-encode-octet-string (ldap-filter-attribute filter))
+           (apply #'ber-encode-sequence chunks))
+          :constructed t)))
       (ldap-filter-ge
        (ber-encode-context
         5 (%ava (ldap-filter-attribute filter) (ldap-filter-value filter))

@@ -82,44 +82,37 @@
     ((:sub :whole-subtree :subtree)
      (%dn-under-p dn base))))
 
-(defun %wildcard-match-p (value pattern)
-  (cond
-    ((zerop (length pattern)) (zerop (length value)))
-    ((not (find #\* pattern))
-     (string-equal value pattern))
-    (t
-     (let* ((parts (uiop:split-string pattern :separator '(#\*)))
-            (star-start (char= (char pattern 0) #\*))
-            (star-end (char= (char pattern (1- (length pattern))) #\*))
-            (head (unless star-start (first parts)))
-            (tail (unless star-end (car (last parts))))
-            (middle (subseq parts
-                            (if star-start 0 1)
-                            (if star-end (length parts) (1- (length parts)))))
-            (pos 0)
-            (limit (length value)))
-       (when head
-         (unless (and (>= (length value) (length head))
-                      (string-equal head value :end2 (length head)))
-           (return-from %wildcard-match-p nil))
-         (setf pos (length head)))
-       (when tail
-         (unless (and (>= (length value) (+ pos (length tail)))
-                      (string-equal tail value
-                                    :start2 (- (length value) (length tail))))
-           (return-from %wildcard-match-p nil))
-         (setf limit (- (length value) (length tail))))
-       (dolist (m middle t)
-         (when (plusp (length m))
-           (let ((found (search m value :start2 pos :end2 limit :test #'char-equal)))
-             (unless found
-               (return-from %wildcard-match-p nil))
-             (setf pos (+ found (length m))))))))))
+(defun %mock-text (value)
+  "Filter values may be octet vectors; the mock stores strings."
+  (if (stringp value)
+      value
+      (encoding-protocol:decode value :encoding :utf-8)))
+
+(defun %substring-match-p (value initial any final)
+  "RFC 4511 SubstringFilter match, case-insensitive like the mock's equality."
+  (let ((pos 0)
+        (end (length value)))
+    (when initial
+      (unless (and (<= (length initial) end)
+                   (string-equal initial value :end2 (length initial)))
+        (return-from %substring-match-p nil))
+      (setf pos (length initial)))
+    (when final
+      (unless (and (<= (+ pos (length final)) end)
+                   (string-equal final value :start2 (- end (length final))))
+        (return-from %substring-match-p nil))
+      (setf end (- end (length final))))
+    (dolist (m any t)
+      (let ((found (search m value :start2 pos :end2 end :test #'char-equal)))
+        (unless found
+          (return-from %substring-match-p nil))
+        (setf pos (+ found (length m)))))))
 
 (defun %attr-match-p (attrs filter)
   (labels ((vals (name) (%attr-values attrs name))
            (any (name pred)
-             (some pred (vals name))))
+             (some pred (vals name)))
+           (text (filter) (%mock-text (ldap-filter-value filter))))
     (etypecase filter
       (ldap-filter-and
        (every (lambda (f) (%attr-match-p attrs f)) (ldap-filter-filters filter)))
@@ -131,32 +124,42 @@
        (not (null (assoc (ldap-filter-attribute filter) attrs :test #'string-equal))))
       (ldap-filter-equality
        (any (ldap-filter-attribute filter)
-            (lambda (v) (string-equal v (ldap-filter-value filter)))))
+            (lambda (v) (string-equal v (text filter)))))
       (ldap-filter-approx
        (any (ldap-filter-attribute filter)
             (lambda (v)
-              (or (string-equal v (ldap-filter-value filter))
-                  (search (ldap-filter-value filter) v :test #'char-equal)))))
+              (or (string-equal v (text filter))
+                  (search (text filter) v :test #'char-equal)))))
       (ldap-filter-ge
        (any (ldap-filter-attribute filter)
-            (lambda (v) (string>= v (ldap-filter-value filter)))))
+            (lambda (v) (string>= v (text filter)))))
       (ldap-filter-le
        (any (ldap-filter-attribute filter)
-            (lambda (v) (string<= v (ldap-filter-value filter)))))
+            (lambda (v) (string<= v (text filter)))))
       (ldap-filter-substring
-       (any (ldap-filter-attribute filter)
-            (lambda (v) (%wildcard-match-p v (ldap-filter-value filter))))))))
+       (let ((initial (ldap-filter-initial filter))
+             (any (ldap-filter-any filter))
+             (final (ldap-filter-final filter)))
+         (any (ldap-filter-attribute filter)
+              (lambda (v)
+                (%substring-match-p v
+                                    (and initial (%mock-text initial))
+                                    (mapcar #'%mock-text any)
+                                    (and final (%mock-text final))))))))))
 
 (defun %password-of (attrs)
   (first (%attr-values attrs "userPassword")))
 
-(defmethod ldap-bind ((dir mock-ldap-directory) &key dn password)
+(defmethod ldap-bind ((dir mock-ldap-directory) &key dn password allow-unauthenticated)
   (call-with-bind-restarts
    (or dn "") (or password "")
    (lambda (dn password)
+     (setf (ldap-connection-bound-dn dir) nil)
+     (%refuse-unauthenticated-bind dn password allow-unauthenticated)
      (cond
-       ((zerop (length (or dn "")))
-        (setf (ldap-connection-bound-dn dir) nil)
+       ((or (zerop (length (or dn "")))
+            (zerop (length (or password ""))))
+        ;; anonymous, or an unauthenticated bind the caller allowed
         dir)
        (t
         (let ((entry (%get-entry dir dn)))
@@ -165,7 +168,7 @@
                    :message (format nil "no such bind DN ~S" dn)
                    :matched-dn dn))
           (let ((want (%password-of (cdr entry))))
-            (unless (and want (string= want (or password "")))
+            (unless (and want (string= want password))
               (error 'ldap-invalid-credentials
                      :message "simple bind failed"
                      :matched-dn dn))

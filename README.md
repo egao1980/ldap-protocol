@@ -6,7 +6,7 @@ Lispy **CLOS** LDAP client protocol for [cl-stack](https://github.com/egao1980/c
 |--------|------|------|
 | `ldap-protocol` (`stack-ldap`) | Protocol + BER + in-memory `mock-ldap-directory` | this repo |
 
-Wave-1 is encode + mock directory. Live usocket / `cl-stack-ssl` (LDAPS, StartTLS) slots are on `ldap-connection`; a dockerized OpenLDAP parity canary is later.
+Wave-1 is encode + mock directory. Responses are not decoded yet, so `ldap-bind` and `ldap-search` on a wire connection signal `ldap-unwilling-to-perform` and send nothing; use `mock-ldap-directory`. Live usocket / `cl-stack-ssl` (LDAPS, StartTLS) slots are on `ldap-connection`; a dockerized OpenLDAP parity canary is later.
 
 ```lisp
 (asdf:load-system "ldap-protocol")
@@ -27,13 +27,19 @@ Wave-1 is encode + mock directory. Live usocket / `cl-stack-ssl` (LDAPS, StartTL
 | Piece | Notes |
 |-------|--------|
 | `ldap-connection` | `host` `port` `ssl-p` `starttls-p` `bound-dn`; optional `:stream` (binary or `ldap-byte-pipe`) |
+| Bind | `bound-dn` is set only after a successful bind. A DN with an empty password (unauthenticated bind, RFC 4513 §5.1.2) signals `ldap-unwilling-to-perform` unless `:allow-unauthenticated t` |
 | GFs | `ldap-bind` (simple) `ldap-search` `ldap-compare` `ldap-add` `ldap-modify` `ldap-delete` `ldap-unbind` |
 | Search | `:scope` `:base` `:one` `:sub`; `:deref` `:never` `:searching` `:finding` `:always` |
 | Filters | sexp → `compile-ldap-filter` → `ldap-filter-string` (RFC 4515) |
 | BER | `ber-encode-integer` / `ber-encode-octet-string` / `encode-ldap-bind-request` (internal TLV module; UTF-8 via `encoding-protocol`; not `asn1-protocol` yet) |
 | Mock | `mock-ldap-directory` — DN → attribute alist |
 
-Filter operators: `&` `\|` `!` `=` `>=` `<=` `~=` `*` (also `:and` `:or` `:not` `:eq` `:ge` `:le` `:approx` `:present`).
+Filter operators: `&` `\|` `!` `=` `>=` `<=` `~=` `*` (also `:and` `:or` `:not` `:eq` `:ge` `:le` `:approx` `:present`), and `(:substring attr :initial … :any (…) :final …)`.
+
+- `(= attr value)` is always an equality match: `*` in the value is literal, so outside input is safe there. Wildcards only come from `:substring` and `*`.
+- Values: strings (UTF-8), integers or octet vectors. Attributes: RFC 4512 attribute descriptions (`cn`, `cn;lang-en`, `2.5.4.3`). Anything else signals `ldap-filter-error`.
+- `escape-ldap-filter-value` gives the RFC 4515 escaped form (UTF-8 octets, `\xx`) for callers who build filter strings by hand.
+- Filter strings and BER are checked against JNDI (`tests/fixtures/FilterVectors.java`) and ldap3 (`tests/fixtures/check_ldap3.py`).
 
 ```lisp
 (stack-ldap:ldap-filter-string
