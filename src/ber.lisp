@@ -170,3 +170,70 @@
        (ber-encode-boolean types-only)
        (encode-ldap-filter filter-obj)
        attr-seq)))))
+
+(defun %value-list (values)
+  "The values after an attribute name: given one by one, or as one list."
+  (if (and values (null (rest values)) (listp (first values)))
+      (first values)
+      values))
+
+(defun %encode-attribute (name values &key (values-required t))
+  "PartialAttribute / Attribute: type, then the SET OF values (strings,
+integers, octet vectors). An Attribute has at least one value (RFC 4511 §4.1.7)."
+  (when (and values-required (null values))
+    (error 'ldap-protocol-error
+           :message (format nil "attribute ~A has no value to add" name)))
+  (ber-encode-sequence
+   (ber-encode-octet-string (string name))
+   (apply #'ber-encode-set
+          (mapcar (lambda (value)
+                    (ber-encode-octet-string
+                     (if (integerp value) (princ-to-string value) value)))
+                  values))))
+
+(defun encode-ldap-add-request (&key (message-id 1) (dn "") attributes)
+  "LDAPMessage + AddRequest (APPLICATION 8). ATTRIBUTES is an alist, name →
+value list, as LDAP-ADD takes it: strings (UTF-8), integers or octet vectors.
+An attribute without a value signals LDAP-PROTOCOL-ERROR."
+  (encode-ldap-message
+   message-id
+   (ber-encode-application
+    8
+    (concatenate-octets
+     (ber-encode-octet-string dn)
+     (apply #'ber-encode-sequence
+            (loop for (name . values) in attributes
+                  collect (%encode-attribute name (%value-list values))))))))
+
+(defun %modification-enum (operation)
+  (case operation
+    (:add 0)
+    (:delete 1)
+    (:replace 2)
+    (t (error 'ldap-protocol-error
+              :message (format nil "unknown modification ~S: :ADD, :DELETE or :REPLACE"
+                               operation)))))
+
+(defun encode-ldap-modify-request (&key (message-id 1) (dn "") modifications)
+  "LDAPMessage + ModifyRequest (APPLICATION 6). MODIFICATIONS as LDAP-MODIFY
+takes them: (:ADD attr values) (:DELETE attr [values]) (:REPLACE attr values).
+:DELETE or :REPLACE without values removes the attribute; :ADD without values
+signals LDAP-PROTOCOL-ERROR."
+  (encode-ldap-message
+   message-id
+   (ber-encode-application
+    6
+    (concatenate-octets
+     (ber-encode-octet-string dn)
+     (apply #'ber-encode-sequence
+            (loop for (operation name . values) in modifications
+                  collect (ber-encode-sequence
+                           (ber-encode-enumerated (%modification-enum operation))
+                           (%encode-attribute name (%value-list values)
+                                              :values-required (eq operation :add)))))))))
+
+(defun encode-ldap-delete-request (&key (message-id 1) (dn ""))
+  "LDAPMessage + DelRequest (APPLICATION 10, primitive: the DN)."
+  (encode-ldap-message
+   message-id
+   (ber-encode-application 10 (string-to-utf8 dn) :constructed nil)))

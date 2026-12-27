@@ -80,6 +80,9 @@
    #:ber-encode-set
    #:encode-ldap-bind-request
    #:encode-ldap-search-request
+   #:encode-ldap-add-request
+   #:encode-ldap-modify-request
+   #:encode-ldap-delete-request
    #:encode-ldap-unbind-request
 
    ;; mock

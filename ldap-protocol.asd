@@ -1,5 +1,5 @@
 (defsystem "ldap-protocol"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "CLOS LDAP protocol for cl-stack (RFC 4511/4515, stack-ldap)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -22,6 +22,7 @@
                (:file "filter-test")
                (:file "escape-test")
                (:file "ber-test")
+               (:file "request-test")
                (:file "wire-test")
                (:file "mock-test")
                (:file "restarts-test"))
